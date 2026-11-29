@@ -1,5 +1,6 @@
 import { BedrockRuntimeClient, ConverseStreamCommand, type ContentBlock } from "@aws-sdk/client-bedrock-runtime";
 import { awsCredentialsProvider } from "@vercel/oidc-aws-credentials-provider";
+import { isIP } from "node:net";
 import { auth } from "@clerk/nextjs/server";
 import { maxTutorMessageLength, maxTutorReplyHistoryLength, type AIMessage } from "../../../lib/ai-tutor";
 import { tutorQuota } from "../../../lib/tutor-quota";
@@ -74,12 +75,12 @@ function isEncodedPage(value: unknown): value is EncodedPage {
     page.image.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(page.image);
 }
 
-async function checkQuota(userId: string) {
+async function checkQuota(userId: string, clientIp: string | undefined) {
   try {
-    const { accepted, usage } = await tutorQuota(userId, true);
+    const { accepted, usage } = await tutorQuota(userId, true, clientIp);
     if (accepted) return;
     const retryAfter = Math.max(1, Math.ceil(((usage.nextAvailableAt ?? Date.now()) - Date.now()) / 1000));
-    return Response.json({ error: "You’ve used all five tutor questions.", usage }, {
+    return Response.json({ error: "The live tutor question limit has been reached. Try again later.", usage }, {
       status: 429,
       headers: { ...noStore, "Retry-After": String(retryAfter) },
     });
@@ -93,7 +94,7 @@ export async function POST(request: Request) {
   if (!userId) return Response.json({ error: "Sign in to use the AI tutor." }, { status: 401, headers: noStore });
 
   const live = process.env.NEXT_PUBLIC_AI_TUTOR_MODE === "live";
-  if (live && (process.env.VERCEL_ENV !== "preview" || process.env.AI_TUTOR_ENABLED !== "true")) {
+  if (live && (!["preview", "production"].includes(process.env.VERCEL_ENV ?? "") || process.env.AI_TUTOR_ENABLED !== "true")) {
     return Response.json({ error: "The live AI tutor is not enabled yet." }, { status: 503 });
   }
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
@@ -139,7 +140,9 @@ export async function POST(request: Request) {
     return Response.json({ error: "Live tutor safety checks are not configured." }, { status: 503, headers: noStore });
   }
 
-  const blocked = await checkQuota(userId);
+  const forwardedIp = request.headers.get("x-forwarded-for")?.trim();
+  const clientIp = forwardedIp && isIP(forwardedIp) ? forwardedIp : undefined;
+  const blocked = await checkQuota(userId, clientIp);
   if (blocked) return blocked;
 
   try {
