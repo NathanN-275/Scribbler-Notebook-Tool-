@@ -1,4 +1,4 @@
-import { defaultEditorSettings, type EditorSettings, type Folder, type Library, type Note, type Page } from "./notebooks";
+import { announceLibraryChange, defaultEditorSettings, openDatabase, paperTypes, stampRevision, type EditorSettings, type Folder, type Library, type Note, type Page } from "./notebooks";
 
 export type BackupPage = Omit<Page, "background"> & { background?: string };
 export type BackupNote = Omit<Note, "pages"> & { pages: BackupPage[] };
@@ -72,7 +72,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function validateBackup(value: unknown): LibraryBackup {
+const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const isOptional = <T>(value: unknown, check: (item: unknown) => item is T) => value === undefined || check(value);
+
+function isPoint(value: unknown) {
+  return isRecord(value) && isFiniteNumber(value.x) && isFiniteNumber(value.y);
+}
+
+function isStroke(value: unknown) {
+  return isRecord(value) && typeof value.id === "string" && (value.tool === "pen" || value.tool === "pencil") &&
+    typeof value.color === "string" && isFiniteNumber(value.width) && Array.isArray(value.points) && value.points.every(isPoint);
+}
+
+function isTextBox(value: unknown) {
+  return isRecord(value) && typeof value.id === "string" && typeof value.text === "string" &&
+    [value.x, value.y, value.width, value.height].every(isFiniteNumber) &&
+    isOptional(value.rotation, isFiniteNumber) && isOptional(value.textScale, isFiniteNumber);
+}
+
+function isBackupPage(value: unknown) {
+  return isRecord(value) && typeof value.id === "string" && Array.isArray(value.strokes) && value.strokes.every(isStroke) &&
+    Array.isArray(value.textBoxes) && value.textBoxes.every(isTextBox) && (value.background === undefined || typeof value.background === "string");
+}
+
+function isStudyItem(value: unknown) {
+  return isRecord(value) && typeof value.id === "string" && (value.type === "flashcard" || value.type === "question") &&
+    typeof value.pageId === "string" && typeof value.prompt === "string" && typeof value.answer === "string" && isFiniteNumber(value.createdAt);
+}
+
+/** Checks everything the editor and library read, so a damaged or hand-edited backup can't store notes that crash them. */
+function isBackupNote(value: unknown) {
+  return isRecord(value) && typeof value.id === "string" && typeof value.name === "string" && isFiniteNumber(value.createdAt) &&
+    (value.folderId === null || value.folderId === undefined || typeof value.folderId === "string") &&
+    paperTypes.includes(value.paper as Note["paper"]) && isOptional(value.paperSpacing, isFiniteNumber) && isOptional(value.updatedAt, isFiniteNumber) &&
+    Array.isArray(value.pages) && value.pages.length > 0 && value.pages.every(isBackupPage) &&
+    (value.tags === undefined || (Array.isArray(value.tags) && value.tags.every((tag) => typeof tag === "string"))) &&
+    (value.studyItems === undefined || (Array.isArray(value.studyItems) && value.studyItems.every(isStudyItem)));
+}
+
+export function validateBackup(value: unknown): LibraryBackup {
   if (!isRecord(value) || value.format !== "scribbler-backup" || value.version !== 1 || typeof value.backupId !== "string" ||
     !Array.isArray(value.folders) || !Array.isArray(value.notes) || (value.trash !== undefined && !Array.isArray(value.trash)) || !isRecord(value.editorSettings)) {
     throw new Error("This file is not a supported Scribbler backup.");
@@ -80,13 +118,11 @@ function validateBackup(value: unknown): LibraryBackup {
   if (!value.folders.every((item) => isRecord(item) && typeof item.id === "string" && typeof item.name === "string" && typeof item.createdAt === "number")) {
     throw new Error("A folder in this backup is invalid.");
   }
-  if (!value.notes.every((item) => isRecord(item) && typeof item.id === "string" && typeof item.name === "string" && Array.isArray(item.pages) &&
-    item.pages.every((page) => isRecord(page) && typeof page.id === "string" && Array.isArray(page.strokes) && Array.isArray(page.textBoxes) &&
-      (page.background === undefined || typeof page.background === "string")))) {
+  if (!value.notes.every(isBackupNote)) {
     throw new Error("A note or page in this backup is invalid.");
   }
-  if (value.trash && !value.trash.every((entry) => isRecord(entry) && typeof entry.id === "string" && typeof entry.deletedAt === "number" &&
-    isRecord(entry.note) && typeof entry.note.id === "string" && typeof entry.note.name === "string" && Array.isArray(entry.note.pages))) {
+  if (value.trash && !value.trash.every((entry) => isRecord(entry) && typeof entry.id === "string" && isFiniteNumber(entry.deletedAt) &&
+    isBackupNote(entry.note) && (entry.note as Record<string, unknown>).id === entry.id)) {
     throw new Error("A trashed note in this backup is invalid.");
   }
   const settings = { ...defaultEditorSettings, ...value.editorSettings, id: "editor" as const };
@@ -113,7 +149,8 @@ async function canonicalNote(note: Note | BackupNote) {
       ...(background instanceof Blob ? { background: await blobToDataUrl(background) } : background ? { background } : {}),
     };
   }));
-  const { id, restoredFromId, ...content } = note as Note;
+  // `revision` changes on every save, so it says nothing about whether two notes have the same content.
+  const { id, restoredFromId, revision: _revision, ...content } = note as Note;
   const studyItems = (note.studyItems ?? []).map(({ id: _itemId, pageId, ...item }) => ({ ...item, pageId: `page-${pageIndexes.get(pageId) ?? pageId}` }));
   return JSON.stringify({ ...content, id: restoredFromId ?? id, tags: note.tags ?? [], bookmarked: note.bookmarked ?? false, studyItems, pages: encoded });
 }
@@ -155,6 +192,7 @@ export async function inspectLibraryBackup(file: File, library: Library): Promis
       if (await canonicalNote(copy) === archivedContent) { matchingCopy = true; break; }
     }
     if (matchingCopy) { exactDuplicates += 1; exactDuplicateIds.push(note.id); continue; }
+    // (Restore skips every ID in exactDuplicateIds, so a copy restored earlier with "Keep both" isn't added again.)
     if (existing) {
       if (await canonicalNote(existing) === await canonicalNote(note)) { exactDuplicates += 1; exactDuplicateIds.push(note.id); }
       else conflicts.push({ id: note.id, name: note.name });
@@ -199,61 +237,55 @@ export async function restoreLibraryBackup(
   const exactIds = new Set(preview.exactDuplicateIds);
   const conflictIds = new Set(preview.conflicts.map(({ id }) => id));
 
-  const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open("scribbler", 3);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+  // Use the shared connection: it creates the object stores if this browser has never opened the library.
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const stores = restoreEditorSettings ? ["folders", "notes", "trash", "settings"] : ["folders", "notes", "trash"];
+    const transaction = db.transaction(stores, "readwrite");
+    const folderStore = transaction.objectStore("folders");
+    const noteStore = transaction.objectStore("notes");
+    const trashStore = transaction.objectStore("trash");
+    const localFolderIds = new Set<string>();
+    const localNoteIds = new Set<string>();
+    const localTrashIds = new Set<string>();
+    let foldersRead = false;
+    let notesRead = false;
+    let trashRead = false;
+    const writeWhenReady = () => {
+      if (!foldersRead || !notesRead || !trashRead) return;
+      for (const folder of preview.backup.folders) {
+        if (!localFolderIds.has(folder.id)) folderStore.put(folder);
+      }
+      for (const note of importedById.values()) {
+        if (exactIds.has(note.id)) continue;
+        if (!localNoteIds.has(note.id) && !conflictIds.has(note.id)) {
+          noteStore.put(stampRevision(note));
+          continue;
+        }
+        const choice = choices[note.id];
+        if (choice === "backup") {
+          noteStore.put(stampRevision(note));
+          if (localTrashIds.has(note.id)) trashStore.delete(note.id);
+        }
+        else if (choice === "both") noteStore.put(stampRevision(cloneWithNewIds(note)));
+      }
+      for (const entry of importedTrash) {
+        if (!localNoteIds.has(entry.id) && !importedById.has(entry.id) && !localTrashIds.has(entry.id)) {
+          trashStore.put(entry);
+          localTrashIds.add(entry.id);
+        }
+      }
+      if (restoreEditorSettings) transaction.objectStore("settings").put({ ...preview.backup.editorSettings, id: "editor" });
+    };
+    const folderRequest = folderStore.getAllKeys();
+    folderRequest.onsuccess = () => { folderRequest.result.forEach((id) => localFolderIds.add(String(id))); foldersRead = true; writeWhenReady(); };
+    const noteRequest = noteStore.getAllKeys();
+    noteRequest.onsuccess = () => { noteRequest.result.forEach((id) => localNoteIds.add(String(id))); notesRead = true; writeWhenReady(); };
+    const trashRequest = trashStore.getAllKeys();
+    trashRequest.onsuccess = () => { trashRequest.result.forEach((id) => localTrashIds.add(String(id))); trashRead = true; writeWhenReady(); };
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error ?? new Error("Couldn’t restore this backup."));
+    transaction.onabort = () => reject(transaction.error ?? new Error("Couldn’t restore this backup."));
   });
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const stores = restoreEditorSettings ? ["folders", "notes", "trash", "settings"] : ["folders", "notes", "trash"];
-      const transaction = db.transaction(stores, "readwrite");
-      const folderStore = transaction.objectStore("folders");
-      const noteStore = transaction.objectStore("notes");
-      const trashStore = transaction.objectStore("trash");
-      const localFolderIds = new Set<string>();
-      const localNoteIds = new Set<string>();
-      const localTrashIds = new Set<string>();
-      let foldersRead = false;
-      let notesRead = false;
-      let trashRead = false;
-      const writeWhenReady = () => {
-        if (!foldersRead || !notesRead || !trashRead) return;
-        for (const folder of preview.backup.folders) {
-          if (!localFolderIds.has(folder.id)) folderStore.put(folder);
-        }
-        for (const note of importedById.values()) {
-          if (!localNoteIds.has(note.id) && !conflictIds.has(note.id)) {
-            noteStore.put(note);
-            continue;
-          }
-          if (exactIds.has(note.id)) continue;
-          const choice = choices[note.id];
-          if (choice === "backup") {
-            noteStore.put(note);
-            if (localTrashIds.has(note.id)) trashStore.delete(note.id);
-          }
-          else if (choice === "both") noteStore.put(cloneWithNewIds(note));
-        }
-        for (const entry of importedTrash) {
-          if (!localNoteIds.has(entry.id) && !importedById.has(entry.id) && !localTrashIds.has(entry.id)) {
-            trashStore.put(entry);
-            localTrashIds.add(entry.id);
-          }
-        }
-        if (restoreEditorSettings) transaction.objectStore("settings").put({ ...preview.backup.editorSettings, id: "editor" });
-      };
-      const folderRequest = folderStore.getAllKeys();
-      folderRequest.onsuccess = () => { folderRequest.result.forEach((id) => localFolderIds.add(String(id))); foldersRead = true; writeWhenReady(); };
-      const noteRequest = noteStore.getAllKeys();
-      noteRequest.onsuccess = () => { noteRequest.result.forEach((id) => localNoteIds.add(String(id))); notesRead = true; writeWhenReady(); };
-      const trashRequest = trashStore.getAllKeys();
-      trashRequest.onsuccess = () => { trashRequest.result.forEach((id) => localTrashIds.add(String(id))); trashRead = true; writeWhenReady(); };
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error ?? new Error("Couldn’t restore this backup."));
-      transaction.onabort = () => reject(transaction.error ?? new Error("Couldn’t restore this backup."));
-    });
-  } finally {
-    db.close();
-  }
+  announceLibraryChange();
 }

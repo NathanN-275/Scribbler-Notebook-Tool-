@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Archive, BookOpen, Bookmark, ChevronRight, Download, Folder, FolderOpen, FolderPlus, GripVertical, NotebookPen, Pencil, Plus, Search, Sparkles, Tag, Trash2, Upload, X } from "lucide-react";
 import { Brand } from "./brand";
-import { deleteFolderAndUnfileNotes, emptyTrash, moveNoteToTrash, moveNotesToFolder, newPage, nextUntitledNoteName, readEditorSettings, readLibrary, restoreTrashedNote, saveFolder, saveNote, type Library, type Note, type PaperType, type StudyItem } from "../lib/notebooks";
+import { deleteFolderAndUnfileNotes, emptyTrash, moveNoteToTrash, moveNotesToFolder, newPage, nextUntitledNoteName, readEditorSettings, readLibrary, restoreTrashedNote, saveFolder, saveNote, subscribeToLibraryChanges, touchNote, type Library, type Note, type PaperType, type StudyItem } from "../lib/notebooks";
 import { standardPaperSpacing } from "../lib/paper";
 import { PaperControls, PaperPreview, paperStyle } from "./paper-controls";
 import { createLibraryBackup, inspectLibraryBackup, restoreLibraryBackup, type RestoreChoice, type RestorePreview } from "../lib/backup";
@@ -67,6 +67,16 @@ export function LibraryView() {
     );
     return () => { active = false; };
   }, [request]);
+
+  // Pick up changes made in other tabs, such as edits in an open note.
+  useEffect(() => subscribeToLibraryChanges(() => {
+    void readLibrary().then((value) => {
+      setLibrary(value);
+      const existing = new Set(value.notes.map((note) => note.id));
+      setSelectedNotes((current) => current.filter((id) => existing.has(id)));
+      setFolderId((current) => current && value.folders.some((item) => item.id === current) ? current : null);
+    }, () => undefined);
+  }), []);
 
   const folder = library?.folders.find((item) => item.id === folderId);
   const search = query.trim().toLocaleLowerCase();
@@ -144,7 +154,7 @@ export function LibraryView() {
   }, [reviewOpen]);
 
   function toggleBookmark(note: Note) {
-    const updated = { ...note, bookmarked: !note.bookmarked, updatedAt: Date.now() };
+    const updated = touchNote({ ...note, bookmarked: !note.bookmarked });
     void saveNote(updated).then(() => setLibrary((current) => current && ({ ...current, notes: current.notes.map((item) => item.id === note.id ? updated : item) })), () => setActionError("Couldn’t save this bookmark. Check browser storage and try again."));
   }
 
@@ -218,7 +228,7 @@ export function LibraryView() {
   async function removeStudyItem(noteId: string, itemId: string) {
     const note = library?.notes.find((item) => item.id === noteId);
     if (!note) return;
-    const updated = { ...note, studyItems: (note.studyItems ?? []).filter((item) => item.id !== itemId), updatedAt: Date.now() };
+    const updated = touchNote({ ...note, studyItems: (note.studyItems ?? []).filter((item) => item.id !== itemId) });
     try {
       await saveNote(updated);
       setLibrary((current) => current && ({ ...current, notes: current.notes.map((item) => item.id === noteId ? updated : item) }));
@@ -252,8 +262,9 @@ export function LibraryView() {
     setBackupBusy(true);
     setBackupError("");
     try {
-      const settings = await readEditorSettings();
-      const blob = await createLibraryBackup(library, settings);
+      // Read fresh data so edits made in other tabs since this page loaded are included.
+      const [current, settings] = await Promise.all([readLibrary(), readEditorSettings()]);
+      const blob = await createLibraryBackup(current, settings);
       const date = new Date().toISOString().slice(0, 10);
       downloadBlob(blob, `scribbler-backup-${date}.scribbler`);
     } catch {
@@ -371,7 +382,7 @@ export function LibraryView() {
         </aside>
         <main className="library-main">
           <div className="library-topline">
-            {folder && <div className="breadcrumbs"><button onClick={() => setFolderId(null)}>Library</button><ChevronRight size={14} /><span>Folder</span></div>}
+            {folder && <div className="breadcrumbs"><button onClick={() => setFolderId(null)}>Library</button><ChevronRight size={14} /><span>{folder.name}</span></div>}
           </div>
           <div className="library-title">
             <div><h1>{folder?.name ?? (viewMode === "tags" ? "Study tags" : viewMode === "study" ? "Study material" : viewMode === "trash" ? "Trash" : "Your library")}</h1><p>{folder ? "Notes in this folder." : viewMode === "trash" ? "Deleted notes stay here until you empty Trash." : "Create, organize, and revisit your notes."}</p></div>

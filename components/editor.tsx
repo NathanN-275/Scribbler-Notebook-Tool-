@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
 import { BookOpen, Bookmark, BookMarked, Check, ChevronLeft, ChevronRight, Copy, Download, Eraser, FileText, Hand, Keyboard, Lasso, Pencil, PenTool, Plus, Redo2, Settings, Shapes, Sparkles, Trash2, Type, Undo2, Upload, X, ZoomIn, ZoomOut } from "lucide-react";
-import { defaultEditorSettings, newPage, nextUntitledNoteName, readEditorSettings, readLibrary, readNote, saveEditorSettings, saveNote, storageFailureMessage, type EditorSettings, type Note, type Page, type StudyItem } from "../lib/notebooks";
+import { defaultEditorSettings, isNoteInTrash, mergeNote, newPage, nextUntitledNoteName, NoteMissingError, readEditorSettings, readLibrary, readNote, restoreTrashedNote, saveEditorSettings, saveNote, saveNoteMerged, storageFailureMessage, subscribeToLibraryChanges, type EditorSettings, type Note, type Page, type PaperType, type StudyItem } from "../lib/notebooks";
 import { downloadBlob, makePdf, prepareFilePages, renderPageBlob } from "../lib/files";
-import { InkCanvas, type DrawingTool } from "./ink-canvas";
+import { InkCanvas, type DrawingTool, type EditOptions } from "./ink-canvas";
 import type { PageItems } from "../lib/selection";
 import { InkPalette } from "./ink-palette";
 import { PaperControls, PaperPreview } from "./paper-controls";
@@ -48,6 +48,10 @@ type PaperSettings = Pick<Note, "paper" | "paperSpacing">;
 type PageSnapshot = Pick<Page, "strokes" | "textBoxes">;
 type History = { undo: PageSnapshot[]; redo: PageSnapshot[] };
 type PreparedPage = { id: string; filename: string; pageNumber: number; background: Blob };
+type SaveWaiter = { resolve: () => void; reject: (error: unknown) => void };
+type SaveQueue = { running: boolean; pending?: Note; waiters: SaveWaiter[] };
+/** Consecutive edits with the same coalesce key share one undo step until the user pauses this long. */
+const coalesceWindowMs = 1200;
 
 function ToolButton({ label, children, active, onClick, disabled }: {
   label: string; children: ReactNode; active?: boolean; onClick: () => void; disabled?: boolean;
@@ -59,20 +63,27 @@ function ToolButton({ label, children, active, onClick, disabled }: {
 function BlobPreview({ blob, label }: { blob: Blob; label: string }) {
   const [url, setUrl] = useState("");
   useEffect(() => {
+    // An object URL is an external resource: create it here so it can be revoked on cleanup.
     const objectUrl = URL.createObjectURL(blob);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setUrl(objectUrl);
     return () => URL.revokeObjectURL(objectUrl);
   }, [blob]);
   return url ? <img src={url} alt={label} /> : <span className="page-thumbnail-loading" />;
 }
 
-function NotePagePreview({ note, page, label, resolution = 2 }: { note: Note; page: Page; label: string; resolution?: number }) {
+function NotePagePreview({ paper, paperSpacing, page, label, resolution = 2 }: { paper: PaperType; paperSpacing: number; page: Page; label: string; resolution?: number }) {
   const [blob, setBlob] = useState<Blob>();
   useEffect(() => {
     let active = true;
-    renderPageBlob(note, page, resolution).then((rendered) => { if (active) setBlob(rendered); }).catch(() => undefined);
-    return () => { active = false; };
-  }, [note, page, resolution]);
+    // Wait for a pause so the page being drawn on isn't re-rendered on every stroke.
+    const timer = window.setTimeout(() => {
+      renderPageBlob({ paper, paperSpacing }, page, resolution).then((rendered) => { if (active) setBlob(rendered); }).catch(() => undefined);
+    }, blob ? 400 : 0);
+    return () => { active = false; window.clearTimeout(timer); };
+    // `blob` only picks the delay; re-running when it changes would render twice.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paper, paperSpacing, page, resolution]);
   return blob ? <BlobPreview blob={blob} label={label} /> : <span className="page-thumbnail-loading" />;
 }
 
@@ -93,6 +104,8 @@ export function NoteEditor({ noteId }: { noteId: string }) {
   const [inkColors, setInkColors] = useState({ pen: colors[0].value, pencil: colors[0].value });
   const [settings, setSettings] = useState(defaultEditorSettings);
   const [settingsError, setSettingsError] = useState(false);
+  // The toolbar waits for stored settings so saved colors and sizes don't replace the defaults after first paint.
+  const [settingsReady, setSettingsReady] = useState(false);
   const [settingsErrorMessage, setSettingsErrorMessage] = useState("");
   const [widthSlider, setWidthSlider] = useState<{ tool: SizedTool; preset: number }>();
   const [aiOpen, setAiOpen] = useState(false);
@@ -110,6 +123,9 @@ export function NoteEditor({ noteId }: { noteId: string }) {
   const [uploadSelection, setUploadSelection] = useState<string[]>([]);
   const [uploadErrors, setUploadErrors] = useState<string[]>([]);
   const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ filename: string; done: number; total: number }>();
+  const [missingNote, setMissingNote] = useState<{ inTrash: boolean }>();
+  const [restoreBusy, setRestoreBusy] = useState(false);
   const [exportSelection, setExportSelection] = useState<string[]>([]);
   const [exportBusy, setExportBusy] = useState(false);
   const [fileActionError, setFileActionError] = useState("");
@@ -122,7 +138,10 @@ export function NoteEditor({ noteId }: { noteId: string }) {
   const [deletedPage, setDeletedPage] = useState<{ page: Page; index: number }>();
   const [draggedPageId, setDraggedPageId] = useState<string>();
   const histories = useRef(new Map<string, History>());
-  const latestSave = useRef(0);
+  const lastCoalesce = useRef<{ key: string; at: number }>(undefined);
+  const saveQueue = useRef<SaveQueue>({ running: false, waiters: [] });
+  /** The version of this note last read from or written to storage, used to merge with other tabs. */
+  const baseRef = useRef<Note>(undefined);
   const noteRef = useRef<Note | null | undefined>(undefined);
   const eraserDialog = useRef<HTMLDialogElement>(null);
   const paperDialog = useRef<HTMLDialogElement>(null);
@@ -155,6 +174,7 @@ export function NoteEditor({ noteId }: { noteId: string }) {
     let active = true;
     readNote(noteId).then((stored) => {
       if (!active) return;
+      baseRef.current = stored;
       setNote(stored ?? null);
       const pageId = new URLSearchParams(window.location.search).get("page");
       const linkedPageIndex = stored?.pages.findIndex((item) => item.id === pageId) ?? -1;
@@ -165,8 +185,10 @@ export function NoteEditor({ noteId }: { noteId: string }) {
       setSettings(stored);
       const fallback = availableSwatches(stored)[0]?.value ?? colors[0].value;
       setInkColors({ pen: fallback, pencil: fallback });
+      setSettingsReady(true);
     }, (error) => {
       if (!active) return;
+      setSettingsReady(true);
       setSettingsError(true);
       setSettingsErrorMessage(storageFailureMessage(error, "load your editor settings"));
     });
@@ -244,6 +266,33 @@ export function NoteEditor({ noteId }: { noteId: string }) {
     if (shortcutsOpen && shortcutsDialog.current && !shortcutsDialog.current.open) shortcutsDialog.current.showModal();
   }, [shortcutsOpen]);
 
+  const markMissing = useCallback((inTrash: boolean) => {
+    setMissingNote({ inTrash });
+    setSaveStatus("error");
+    setSaveErrorMessage(inTrash
+      ? "This note was moved to Trash in another tab, so changes here won’t be saved. Restore it to keep editing."
+      : "This note was deleted in another tab, so changes here won’t be saved. Restore it to keep editing.");
+  }, []);
+
+  useEffect(() => subscribeToLibraryChanges((noteIds) => {
+    if (noteIds && !noteIds.includes(noteId)) return;
+    const queue = saveQueue.current;
+    // A save in progress merges with storage itself; this tab's own writes echo back here and are skipped below.
+    if (queue.running || queue.pending || !baseRef.current) return;
+    void readNote(noteId).then(async (stored) => {
+      const base = baseRef.current;
+      const local = noteRef.current;
+      if (!base || !local || saveQueue.current.running || saveQueue.current.pending) return;
+      if (!stored) { markMissing(await isNoteInTrash(noteId)); return; }
+      if (stored.revision && stored.revision === base.revision) return;
+      const rebased = mergeNote(base, local, stored);
+      baseRef.current = stored;
+      noteRef.current = rebased;
+      setNote(rebased);
+      setMissingNote(undefined);
+    }).catch(() => undefined);
+  }), [markMissing, noteId]);
+
   useEffect(() => {
     if (saveStatus === "saved") return;
     function warn(event: BeforeUnloadEvent) { event.preventDefault(); event.returnValue = true; }
@@ -251,22 +300,80 @@ export function NoteEditor({ noteId }: { noteId: string }) {
     return () => window.removeEventListener("beforeunload", warn);
   }, [saveStatus]);
 
-  const persist = useCallback(async (updated: Note) => {
+  /**
+   * Writes the newest version of the note. Only one write runs at a time; edits made meanwhile collapse into
+   * a single follow-up write. Each write merges with storage so changes from other tabs are kept.
+   */
+  const drainSaves = useCallback(async () => {
+    const queue = saveQueue.current;
+    if (queue.running) return;
+    queue.running = true;
+    let failed = false;
+    while (queue.pending) {
+      const local = queue.pending;
+      const waiters = queue.waiters;
+      queue.pending = undefined;
+      queue.waiters = [];
+      try {
+        const stored = await saveNoteMerged(baseRef.current ?? local, local);
+        baseRef.current = stored;
+        if (queue.pending) {
+          // Newer edits are waiting: carry them onto what was just stored.
+          const rebased = mergeNote(local, queue.pending, stored);
+          if (noteRef.current === queue.pending) { noteRef.current = rebased; setNote(rebased); }
+          queue.pending = rebased;
+        } else if (noteRef.current === local) {
+          noteRef.current = stored;
+          setNote(stored);
+        }
+        waiters.forEach((waiter) => waiter.resolve());
+      } catch (error) {
+        failed = true;
+        const rejected = [...waiters, ...queue.waiters];
+        queue.pending = undefined;
+        queue.waiters = [];
+        if (error instanceof NoteMissingError) markMissing(error.inTrash);
+        else { setSaveStatus("error"); setSaveErrorMessage(storageFailureMessage(error, "save this note")); }
+        rejected.forEach((waiter) => waiter.reject(error));
+      }
+    }
+    queue.running = false;
+    if (!failed) { setSaveStatus("saved"); setSaveErrorMessage(""); }
+  }, [markMissing]);
+
+  const persist = useCallback((updated: Note) => {
     const saved = { ...updated, updatedAt: Date.now() };
     noteRef.current = saved;
     setNote(saved);
     setSaveStatus("saving");
-    const request = ++latestSave.current;
-    try {
-      await saveNote(saved);
-      if (request === latestSave.current) { setSaveStatus("saved"); setSaveErrorMessage(""); }
-    } catch (error) {
-      if (request === latestSave.current) { setSaveStatus("error"); setSaveErrorMessage(storageFailureMessage(error, "save this note")); }
-      throw error;
-    }
-  }, []);
+    return new Promise<void>((resolve, reject) => {
+      const queue = saveQueue.current;
+      queue.pending = saved;
+      queue.waiters.push({ resolve, reject });
+      void drainSaves();
+    });
+  }, [drainSaves]);
 
-  const editPage = useCallback((pageId: string, update: (current: Page) => Page) => {
+  async function restoreMissingNote() {
+    const local = noteRef.current;
+    if (!local || restoreBusy) return;
+    setRestoreBusy(true);
+    try {
+      if (await isNoteInTrash(local.id)) {
+        await restoreTrashedNote(local.id);
+        const restored = await readNote(local.id);
+        if (restored) baseRef.current = restored;
+      } else {
+        baseRef.current = await saveNote(local);
+      }
+      setMissingNote(undefined);
+      await persist(local);
+    } catch (error) {
+      if (!(error instanceof NoteMissingError)) setSaveErrorMessage(storageFailureMessage(error, "restore this note"));
+    } finally { setRestoreBusy(false); }
+  }
+
+  const editPage = useCallback((pageId: string, update: (current: Page) => Page, options?: EditOptions) => {
     const currentNote = noteRef.current;
     const currentPage = currentNote?.pages.find((item) => item.id === pageId);
     if (!currentNote || !currentPage) return;
@@ -275,7 +382,12 @@ export function NoteEditor({ noteId }: { noteId: string }) {
     const updatedPage = update(currentPage);
     const changed = updatedPage.strokes !== currentPage.strokes || updatedPage.textBoxes !== currentPage.textBoxes;
     if (!changed) return;
-    histories.current.set(pageId, { undo: [...existing.undo, before].slice(-60), redo: [] });
+    const now = Date.now();
+    const key = options?.coalesce && `${pageId}:${options.coalesce}`;
+    const previous = lastCoalesce.current;
+    const continuing = key && previous?.key === key && now - previous.at < coalesceWindowMs && existing.undo.length > 0;
+    lastCoalesce.current = key ? { key, at: now } : undefined;
+    histories.current.set(pageId, { undo: continuing ? existing.undo : [...existing.undo, before].slice(-60), redo: [] });
     void persist({ ...currentNote, pages: currentNote.pages.map((current) => current.id === pageId ? updatedPage : current) }).catch(() => undefined);
   }, [persist]);
 
@@ -284,6 +396,7 @@ export function NoteEditor({ noteId }: { noteId: string }) {
     const entry = histories.current.get(page.id);
     const target = entry?.[direction].pop();
     if (!entry || !target) return;
+    lastCoalesce.current = undefined;
     const current: PageSnapshot = { strokes: page.strokes, textBoxes: page.textBoxes };
     entry[direction === "undo" ? "redo" : "undo"].push(current);
     void persist({ ...note, pages: note.pages.map((item) => item.id === page.id ? { ...item, ...target } : item) }).catch(() => undefined);
@@ -484,18 +597,22 @@ export function NoteEditor({ noteId }: { noteId: string }) {
     setUploadSelection([]);
     const prepared: PreparedPage[] = [];
     const errors: string[] = [];
-    for (const file of Array.from(files)) {
-      try {
-        const blobs = await prepareFilePages(file);
-        blobs.forEach((background, index) => prepared.push({ id: crypto.randomUUID(), filename: file.name, pageNumber: index + 1, background }));
-      } catch (error) {
-        errors.push(`${file.name}: ${error instanceof Error ? error.message : "Couldn’t read this file."}`);
+    try {
+      for (const file of Array.from(files)) {
+        try {
+          setUploadProgress({ filename: file.name, done: 0, total: 0 });
+          const { pages: blobs, skipped } = await prepareFilePages(file, (done, total) => setUploadProgress({ filename: file.name, done, total }));
+          blobs.forEach((background, index) => prepared.push({ id: crypto.randomUUID(), filename: file.name, pageNumber: index + 1, background }));
+          if (skipped) errors.push(`${file.name}: only the first ${blobs.length} pages were prepared; ${skipped} more ${skipped === 1 ? "page was" : "pages were"} left out. Split the file to add the rest.`);
+        } catch (error) {
+          errors.push(`${file.name}: ${error instanceof Error ? error.message : "Couldn’t read this file."}`);
+        }
       }
-    }
+    } finally { setUploadProgress(undefined); }
     setUploadPages(prepared);
     setUploadErrors(errors);
     setUploadSelection(prepared.map((item) => item.id));
-    if (!prepared.length && !errors.length) setFileActionError("Choose a PDF, DOCX, PNG, or JPEG file under 20 MB.");
+    if (!prepared.length) setFileActionError(errors.length ? errors.join(" ") : "Choose a PDF, DOCX, PNG, or JPEG file under 20 MB.");
   }
 
   async function confirmUpload() {
@@ -537,7 +654,7 @@ export function NoteEditor({ noteId }: { noteId: string }) {
     } finally { setExportBusy(false); }
   }
 
-  if (loadError || !note || !page) {
+  if (loadError || !note || !page || !settingsReady) {
     return <main className="editor-state">
       <Link href="/library" className="button button-outline"><BookOpen size={18} /> Library</Link>
       {loadError ? <div className="state-box" role="alert"><p>Couldn’t load this note from browser storage.</p>
@@ -556,7 +673,7 @@ export function NoteEditor({ noteId }: { noteId: string }) {
       <div className="editor-top-actions">
         <span className="save-indicator" role="status">{saveStatus === "saved" ? <><Check size={15} /><span>Saved</span></> : saveStatus === "saving" ? "Saving…" : "Unsaved"}</span>
         <button type="button" className={note.bookmarked ? "file-action saved-bookmark" : "file-action"} aria-label={note.bookmarked ? "Remove note bookmark" : "Bookmark note"} aria-pressed={!!note.bookmarked} data-tooltip={note.bookmarked ? "Bookmarked" : "Bookmark note"} onClick={() => void persist({ ...note, bookmarked: !note.bookmarked })}><Bookmark size={17} fill={note.bookmarked ? "currentColor" : "none"} /></button>
-        <button type="button" className="file-action" onClick={() => uploadInput.current?.click()} aria-label="Upload pages" data-tooltip="Upload"><Upload size={17} /><span>Upload</span></button>
+        <button type="button" className="file-action" disabled={!!uploadProgress} onClick={() => uploadInput.current?.click()} aria-label="Upload pages" data-tooltip="Upload"><Upload size={17} /><span>Upload</span></button>
         <button type="button" className="file-action" onClick={openExport} aria-label="Export PDF" data-tooltip="Export PDF"><Download size={17} /><span>Export</span></button>
         <button type="button" className="file-action shortcut-help-button" aria-label="Keyboard shortcuts" aria-haspopup="dialog" onClick={() => setShortcutsOpen(true)} data-tooltip="Keyboard shortcuts"><Keyboard size={17} /><span>Shortcuts</span></button>
         <input ref={uploadInput} hidden type="file" multiple accept=".pdf,.docx,.png,.jpg,.jpeg,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/png,image/jpeg"
@@ -613,9 +730,14 @@ export function NoteEditor({ noteId }: { noteId: string }) {
         <button type="button" aria-label="Zoom in" data-tooltip="Zoom in" disabled={zoom >= 2} onClick={() => setZoom((value) => Math.min(2, Math.round((value + .1) * 10) / 10))}><ZoomIn size={19} /></button>
       </div>
     </div>
+    {uploadProgress && <div className="save-error upload-progress" role="status">
+      Preparing {uploadProgress.filename}{uploadProgress.total ? ` · page ${uploadProgress.done} of ${uploadProgress.total}` : "…"}
+    </div>}
     {(saveStatus === "error" || settingsError || fileActionError) && <div className="save-error" role="alert">
-      {fileActionError || (settingsError ? settingsErrorMessage : saveErrorMessage)}
-      {saveStatus === "error" && <button type="button" className="button button-outline" onClick={() => void persist(note).catch(() => undefined)}>Retry save</button>}
+      {fileActionError || (saveStatus === "error" ? saveErrorMessage : settingsErrorMessage)}
+      {saveStatus === "error" && (missingNote
+        ? <button type="button" className="button button-outline" disabled={restoreBusy} onClick={() => void restoreMissingNote()}>{restoreBusy ? "Restoring…" : "Restore note"}</button>
+        : <button type="button" className="button button-outline" onClick={() => void persist(note).catch(() => undefined)}>Retry save</button>)}
       {fileActionError && <button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setFileActionError("")}><X size={16} /></button>}
     </div>}
     <div className="editor-body">
@@ -633,7 +755,7 @@ export function NoteEditor({ noteId }: { noteId: string }) {
               <button type="button" className={page.id === item.id ? "page-thumbnail current" : "page-thumbnail"}
                 aria-label={`Go to page ${index + 1}`} aria-current={page.id === item.id ? "page" : undefined}
                 onClick={() => setPageIndex(index)}>
-                <NotePagePreview note={note} page={item} label="" resolution={0.35} />
+                <NotePagePreview paper={note.paper} paperSpacing={note.paperSpacing} page={item} label="" resolution={0.35} />
                 <span>Page {index + 1}</span>
               </button>
               <div className="page-thumbnail-actions" aria-label={`Reorder page ${index + 1}`}>
@@ -783,7 +905,7 @@ export function NoteEditor({ noteId }: { noteId: string }) {
           const checked = event.currentTarget.checked;
           setExportSelection((current) => checked ? [...current, item.id] : current.filter((id) => id !== item.id));
         }} />
-        <NotePagePreview note={note} page={item} label={`Page ${index + 1}`} />
+        <NotePagePreview paper={note.paper} paperSpacing={note.paperSpacing} page={item} label={`Page ${index + 1}`} resolution={0.6} />
         <span>Page {index + 1}</span>
       </label>)}</div>
       <div className="dialog-actions"><button type="button" className="button button-outline" onClick={() => exportDialog.current?.close()}>Cancel</button>
