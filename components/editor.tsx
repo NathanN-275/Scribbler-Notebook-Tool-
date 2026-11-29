@@ -104,6 +104,8 @@ export function NoteEditor({ noteId }: { noteId: string }) {
   const [inkColors, setInkColors] = useState({ pen: colors[0].value, pencil: colors[0].value });
   const [settings, setSettings] = useState(defaultEditorSettings);
   const [settingsError, setSettingsError] = useState(false);
+  // The toolbar waits for stored settings so saved colors and sizes don't replace the defaults after first paint.
+  const [settingsReady, setSettingsReady] = useState(false);
   const [settingsErrorMessage, setSettingsErrorMessage] = useState("");
   const [widthSlider, setWidthSlider] = useState<{ tool: SizedTool; preset: number }>();
   const [aiOpen, setAiOpen] = useState(false);
@@ -183,8 +185,10 @@ export function NoteEditor({ noteId }: { noteId: string }) {
       setSettings(stored);
       const fallback = availableSwatches(stored)[0]?.value ?? colors[0].value;
       setInkColors({ pen: fallback, pencil: fallback });
+      setSettingsReady(true);
     }, (error) => {
       if (!active) return;
+      setSettingsReady(true);
       setSettingsError(true);
       setSettingsErrorMessage(storageFailureMessage(error, "load your editor settings"));
     });
@@ -650,7 +654,7 @@ export function NoteEditor({ noteId }: { noteId: string }) {
     } finally { setExportBusy(false); }
   }
 
-  if (loadError || !note || !page) {
+  if (loadError || !note || !page || !settingsReady) {
     return <main className="editor-state">
       <Link href="/library" className="button button-outline"><BookOpen size={18} /> Library</Link>
       {loadError ? <div className="state-box" role="alert"><p>Couldn’t load this note from browser storage.</p>

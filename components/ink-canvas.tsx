@@ -31,7 +31,7 @@ type Gesture = { pointerId: number; last: Point } & (
 );
 type TouchZoomGesture = { distance: number; zoom: number; contentX: number; contentY: number };
 
-const textPlaceholder = "type something...";
+const textPlaceholder = "Type something…";
 const pasteOffset = 24;
 
 function boxStyle(box: Bounds, angle = 0): CSSProperties {
