@@ -17,13 +17,16 @@ npm run dev
 
 Open [localhost:3000](http://localhost:3000). Use `npm run build` to create a production build and `npm start` to serve it.
 
+`npm run check` runs everything CI runs: ESLint (`npm run lint`), the TypeScript check, the Vitest suite in `tests/` (`npm test`), and a production build.
+
 ## How it fits together
 
 - `app/` defines the landing page, library, and note routes.
 - `components/editor.tsx` coordinates pages, tool settings, import/export, and save feedback. `components/ink-canvas.tsx` handles drawing, text boxes, selection, and page panning.
-- `lib/ink.ts` holds drawing and hit detection. `lib/files.ts` renders local imports and PDFs. `lib/notebooks.ts` owns the notebook model and IndexedDB transactions.
+- `lib/ink.ts` holds drawing and hit detection. `lib/files.ts` renders local imports and PDFs; `lib/text.ts` holds the text box metrics shared by the editor CSS and PDF export. `lib/notebooks.ts` owns the notebook model and IndexedDB transactions.
+- Every note write stamps a new `revision`. The editor saves by merging its changes with what is stored (`saveNoteMerged`), so a rename, move, or tag change made in another tab isn't overwritten, and a note moved to Trash elsewhere isn't silently re-created. Tabs announce changes over a `BroadcastChannel`, so open editors and the library pick them up live.
 
-Select the active Eraser again to choose between removing a whole stroke and erasing only the part you touch. Undo and redo apply to page edits on the current page and reset when the editor closes. Imported page images and tool settings are local to this browser profile and site address; they do not sync to other devices. Use **Back up** in the library to save a portable `.scribbler` archive, and **Restore** to merge one into the current library.
+Select the active Eraser again to choose between removing a whole stroke and erasing only the part you touch. Undo and redo apply to page edits on the current page and reset when the editor closes. Imports keep the first 100 pages of a document. Imported page images and tool settings are local to this browser profile and site address; they do not sync to other devices. Use **Back up** in the library to save a portable `.scribbler` archive, and **Restore** to merge one into the current library.
 
 ## Vercel
 

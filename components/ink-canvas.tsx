@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent, type TouchEvent as ReactTouchEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent, type TouchEvent as ReactTouchEvent } from "react";
 import { ClipboardPaste, Copy, RotateCw, Trash2 } from "lucide-react";
 import type { EraserMode, Page, PaperType, Point, Stroke, TextBox } from "../lib/notebooks";
 import { caughtByLasso, caughtPolygonByLasso, drawStroke, eraseStrokePoints, hitsStroke, pageHeight, pageWidth } from "../lib/ink";
@@ -14,7 +14,8 @@ export type DrawingTool =
   | { type: "eraser"; radius: number; mode: EraserMode }
   | { type: "lasso" | "pan" | "text" };
 
-type EditPage = (pageId: string, update: (page: Page) => Page) => void;
+export type EditOptions = { /** Edits sharing a key in quick succession form one undo step, e.g. typing in one text box. */ coalesce?: string };
+type EditPage = (pageId: string, update: (page: Page) => Page, options?: EditOptions) => void;
 type EraseGesture = { type: "erase"; radius: number; mode: EraserMode; edits: Map<string, Stroke[]> };
 type TransformAction = "move" | "resize" | "rotate";
 type TransformGesture = {
@@ -67,12 +68,21 @@ export function InkCanvas({ page, pageNumber, paper, paperSpacing, tool, zoom, c
   onZoomChange: (zoom: number) => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  /** Committed strokes drawn once, so live drawing only paints the stroke in progress on top. */
+  const inkLayer = useRef<{ canvas: HTMLCanvasElement; strokes?: Stroke[]; selected?: Set<string> }>(undefined);
   const scroll = useRef<HTMLDivElement>(null);
   const gesture = useRef<Gesture | null>(null);
   const touchZoomGesture = useRef<TouchZoomGesture | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [preview, setPreview] = useState<SelectionTransform>();
-  const [focusedBoxId, setFocusedBoxId] = useState<string>();
+  const pendingFocusBoxId = useRef<string>(undefined);
+  const [, requestRender] = useReducer((count: number) => count + 1, 0);
+  const [selectionTool, setSelectionTool] = useState(tool.type);
+  if (selectionTool !== tool.type) {
+    // Switching tools clears the selection; adjust during render instead of in an effect.
+    setSelectionTool(tool.type);
+    setSelectedIds([]);
+  }
   const selectable = tool.type === "lasso" || tool.type === "pan";
   const activeShape = tool.type === "shape" ? tool.kind : undefined;
   const selection = useMemo(() => {
@@ -86,14 +96,14 @@ export function InkCanvas({ page, pageNumber, paper, paperSpacing, tool, zoom, c
   const bounds = useMemo(() => selectionBounds(selection), [selection]);
   const backgroundUrl = useMemo(() => page.background ? URL.createObjectURL(page.background) : undefined, [page.background]);
 
-  useEffect(() => { setSelectedIds([]); }, [tool.type]);
   useEffect(() => () => { if (backgroundUrl) URL.revokeObjectURL(backgroundUrl); }, [backgroundUrl]);
 
   useLayoutEffect(() => {
-    if (!focusedBoxId) return;
-    canvas.current?.parentElement?.querySelector<HTMLTextAreaElement>(`textarea[data-text-box="${focusedBoxId}"]`)?.focus();
-    setFocusedBoxId(undefined);
-  }, [focusedBoxId]);
+    const boxId = pendingFocusBoxId.current;
+    if (!boxId) return;
+    pendingFocusBoxId.current = undefined;
+    canvas.current?.parentElement?.querySelector<HTMLTextAreaElement>(`textarea[data-text-box="${boxId}"]`)?.focus();
+  });
 
   useEffect(() => {
     const pageId = page.id;
@@ -169,13 +179,34 @@ export function InkCanvas({ page, pageNumber, paper, paperSpacing, tool, zoom, c
     const element = canvas.current;
     const ctx = element?.getContext("2d");
     if (!element || !ctx) return;
-    ctx.setTransform(element.width / pageWidth, 0, 0, element.height / pageHeight, 0, 0);
-    ctx.clearRect(0, 0, pageWidth, pageHeight);
     const current = gesture.current;
-    const strokes = current?.type === "erase" ? applyErasure(page.strokes, current) : page.strokes;
-    for (const stroke of strokes) {
-      const displayed = current?.type === "transform" && current.ids.has(stroke.id) ? transformStroke(stroke, current.transform) : stroke;
-      drawStroke(ctx, displayed, selected.has(stroke.id));
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, element.width, element.height);
+    if (current?.type === "erase" || current?.type === "transform") {
+      // These gestures change committed strokes, so draw everything directly.
+      ctx.setTransform(element.width / pageWidth, 0, 0, element.height / pageHeight, 0, 0);
+      const strokes = current.type === "erase" ? applyErasure(page.strokes, current) : page.strokes;
+      for (const stroke of strokes) {
+        const displayed = current.type === "transform" && current.ids.has(stroke.id) ? transformStroke(stroke, current.transform) : stroke;
+        drawStroke(ctx, displayed, selected.has(stroke.id));
+      }
+    } else {
+      const layer = inkLayer.current ?? { canvas: document.createElement("canvas") };
+      inkLayer.current = layer;
+      if (layer.canvas.width !== element.width || layer.canvas.height !== element.height || layer.strokes !== page.strokes || layer.selected !== selected) {
+        layer.canvas.width = element.width;
+        layer.canvas.height = element.height;
+        const layerCtx = layer.canvas.getContext("2d");
+        if (layerCtx) {
+          layerCtx.setTransform(element.width / pageWidth, 0, 0, element.height / pageHeight, 0, 0);
+          layerCtx.clearRect(0, 0, pageWidth, pageHeight);
+          for (const stroke of page.strokes) drawStroke(layerCtx, stroke, selected.has(stroke.id));
+        }
+        layer.strokes = page.strokes;
+        layer.selected = selected;
+      }
+      ctx.drawImage(layer.canvas, 0, 0);
+      ctx.setTransform(element.width / pageWidth, 0, 0, element.height / pageHeight, 0, 0);
     }
     if (current?.type === "draw") drawStroke(ctx, current.stroke, false);
     if (current?.type === "shape") drawStroke(ctx, current.stroke, false);
@@ -306,7 +337,8 @@ export function InkCanvas({ page, pageNumber, paper, paperSpacing, tool, zoom, c
       const box: TextBox = { id: crypto.randomUUID(), ...position, width, height, text: "" };
       if (empty) updateTextBox(empty.id, position);
       else onEdit(page.id, (current) => ({ ...current, textBoxes: [...current.textBoxes, box] }));
-      setFocusedBoxId(empty?.id ?? box.id);
+      pendingFocusBoxId.current = empty?.id ?? box.id;
+      requestRender();
       return;
     }
     const hitBox = page.textBoxes.findLast((box) => hitsTextBox(box, point));
@@ -401,12 +433,12 @@ export function InkCanvas({ page, pageNumber, paper, paperSpacing, tool, zoom, c
     paint();
   }
 
-  function updateTextBox(id: string, update: Partial<TextBox>) {
+  function updateTextBox(id: string, update: Partial<TextBox>, options?: EditOptions) {
     onEdit(page.id, (data) => {
       const box = data.textBoxes.find((item) => item.id === id);
       if (!box || Object.entries(update).every(([key, value]) => box[key as keyof TextBox] === value)) return data;
       return { ...data, textBoxes: data.textBoxes.map((item) => item.id === id ? { ...item, ...update } : item) };
-    });
+    }, options);
   }
 
   function keyboardTransform(event: ReactKeyboardEvent<HTMLButtonElement>, action: "resize" | "rotate", origin: Point) {
@@ -452,7 +484,7 @@ export function InkCanvas({ page, pageNumber, paper, paperSpacing, tool, zoom, c
                 className={`text-box${isSelected ? " text-selected" : ""}${empty ? " text-empty" : ""}`}
                 style={{ ...boxStyle(displayed, displayed.rotation), "--text-scale": displayed.textScale ?? 1 } as CSSProperties}>
                 {tool.type === "text" ? <textarea data-text-box={box.id} aria-label={`Text box on page ${pageNumber}`} placeholder={textPlaceholder} value={box.text}
-                  onChange={(event) => updateTextBox(box.id, { text: event.currentTarget.value })}
+                  onChange={(event) => updateTextBox(box.id, { text: event.currentTarget.value }, { coalesce: `text:${box.id}` })}
                   onBlur={(event) => {
                     const input = event.currentTarget;
                     const wrapper = input.parentElement;
