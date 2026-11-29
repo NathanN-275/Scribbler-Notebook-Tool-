@@ -424,7 +424,18 @@ kbd { display: inline-block; padding: 2px 5px; border: 1px solid #d1d9cf; border
 /* Sizes match the constants in lib/text.ts, in page units. */
 .text-box-content, .text-box textarea { width: 100%; height: 100%; padding: calc(var(--page-unit) * 5 * var(--text-scale)) calc(var(--page-unit) * 7.5 * var(--text-scale)); color: #202b25; font: calc(var(--page-unit) * 20 * var(--text-scale))/1.35 Arial, sans-serif; white-space: pre-wrap; overflow-wrap: anywhere; }
 .text-box-content { overflow: hidden; }
-.text-box textarea { display: block; min-width: 100%; min-height: 100%; resize: both; border: 1px dashed #6c9a7b; border-radius: 3px; background: #fffefa88; }
+.text-box textarea { display: block; resize: none; border: 1px dashed #6c9a7b; border-radius: 3px; background: #fffefa88; }
+/* Resize handles: right edge, bottom edge, and corner. Visible on hover, while editing, or while dragging. */
+.text-box-handle { position: absolute; z-index: 1; pointer-events: auto; touch-action: none; opacity: 0; transition: opacity 150ms ease-out; }
+.text-box:hover > .text-box-handle, .text-box:focus-within > .text-box-handle, .text-resizing > .text-box-handle, .text-selected > .text-box-handle { opacity: 1; }
+.text-box-handle::before { content: ""; position: absolute; }
+.text-box-handle-e { top: 50%; right: 0; width: 6px; height: 22px; transform: translate(50%, -50%); border-radius: 3px; background: var(--green); cursor: ew-resize; }
+.text-box-handle-e::before { inset: -11px -9px; }
+.text-box-handle-s { bottom: 0; left: 50%; width: 22px; height: 6px; transform: translate(-50%, 50%); border-radius: 3px; background: var(--green); cursor: ns-resize; }
+.text-box-handle-s::before { inset: -9px -11px; }
+.text-box-handle-se { right: 0; bottom: 0; width: 12px; height: 12px; padding: 0; transform: translate(50%, 50%); border: 2px solid var(--green); border-radius: 3px; background: var(--white); cursor: nwse-resize; }
+.text-box-handle-se::before { inset: -14px; }
+@media (hover: none) { .text-editing .text-box-handle { opacity: 1; } }
 .text-box textarea::placeholder, .text-empty .text-box-content { color: #808782; font-size: 11px; opacity: 1; }
 .text-empty { outline: 1px dashed #bbc5bf; }
 .text-selected { outline: 2px dashed #397c5a; background: #397c5a12; }

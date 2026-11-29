@@ -71,3 +71,25 @@ export function selectionBounds(items: PageItems): Bounds | undefined {
   if (left === Infinity) return;
   return { x: left, y: top, width: right - left, height: bottom - top };
 }
+
+export type ResizeEdge = "e" | "s" | "se";
+export type BoxSize = { width: number; height: number };
+
+/**
+ * Resizes a text box from its right edge, bottom edge, or bottom-right corner by a pointer movement in page
+ * units. The text reflows instead of scaling. The top-left corner stays put on the page, also for rotated boxes.
+ */
+export function resizeTextBox(box: TextBox, edge: ResizeEdge, delta: Point, min: BoxSize, max: BoxSize): Bounds {
+  const angle = box.rotation ?? 0;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  // The pointer movement along the box's own axes.
+  const along = delta.x * cos + delta.y * sin;
+  const across = -delta.x * sin + delta.y * cos;
+  const clamp = (value: number, low: number, high: number) => Math.min(Math.max(value, low), Math.max(low, high));
+  const width = edge === "s" ? box.width : clamp(box.width + along, min.width, max.width);
+  const height = edge === "e" ? box.height : clamp(box.height + across, min.height, max.height);
+  const [corner] = textBoxCorners(box);
+  const center = { x: corner.x + width / 2 * cos - height / 2 * sin, y: corner.y + width / 2 * sin + height / 2 * cos };
+  return { x: center.x - width / 2, y: center.y - height / 2, width, height };
+}

@@ -4,7 +4,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, u
 import { ClipboardPaste, Copy, RotateCw, Trash2 } from "lucide-react";
 import type { EraserMode, Page, PaperType, Point, Stroke, TextBox } from "../lib/notebooks";
 import { caughtByLasso, caughtPolygonByLasso, drawStroke, eraseStrokePoints, hitsStroke, pageHeight, pageWidth } from "../lib/ink";
-import { boxCenter, hitsTextBox, selectionBounds, selectionTransform, textBoxCorners, transformBox, transformStroke, transformTextBox, type Bounds, type PageItems, type SelectionTransform } from "../lib/selection";
+import { boxCenter, hitsTextBox, resizeTextBox, selectionBounds, selectionTransform, textBoxCorners, transformBox, transformStroke, transformTextBox, type Bounds, type PageItems, type ResizeEdge, type SelectionTransform } from "../lib/selection";
+import { textFontSize, textLineHeight, textPaddingX, textPaddingY } from "../lib/text";
 import { paperStyle } from "./paper-controls";
 import { shapePoints, type ShapeKind } from "../lib/shapes";
 
@@ -30,6 +31,17 @@ type Gesture = { pointerId: number; last: Point } & (
   | { type: "pan"; start: Point; scrollLeft: number; scrollTop: number }
 );
 type TouchZoomGesture = { distance: number; zoom: number; contentX: number; contentY: number };
+type BoxResize = { pointerId: number; box: TextBox; edge: ResizeEdge; start: Point; undoKey: string };
+
+/** A text box can't get smaller than one short line of text at its text scale. */
+function minimumTextBoxSize(box: TextBox) {
+  const scale = box.textScale ?? 1;
+  return { width: (2 * textPaddingX + textFontSize * 2) * scale, height: (2 * textPaddingY + textFontSize * textLineHeight) * scale };
+}
+
+function boxResizeLimits(box: TextBox) {
+  return { min: minimumTextBoxSize(box), max: { width: pageWidth, height: pageHeight } };
+}
 
 const textPlaceholder = "Type something…";
 const pasteOffset = 24;
@@ -75,6 +87,12 @@ export function InkCanvas({ page, pageNumber, paper, paperSpacing, tool, zoom, c
   const touchZoomGesture = useRef<TouchZoomGesture | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [preview, setPreview] = useState<SelectionTransform>();
+  const boxResize = useRef<BoxResize>(undefined);
+  /** A box that was just resized; after it re-renders at its new width it grows if its text no longer fits. */
+  const boxToFit = useRef<{ id: string; undoKey: string }>(undefined);
+  /** Counts drags so each one is its own undo step, while its follow-up height fit joins it. */
+  const resizeCount = useRef(0);
+  const [boxPreview, setBoxPreview] = useState<{ id: string; bounds: Bounds }>();
   const pendingFocusBoxId = useRef<string>(undefined);
   const [, requestRender] = useReducer((count: number) => count + 1, 0);
   const [selectionTool, setSelectionTool] = useState(tool.type);
@@ -103,6 +121,20 @@ export function InkCanvas({ page, pageNumber, paper, paperSpacing, tool, zoom, c
     if (!boxId) return;
     pendingFocusBoxId.current = undefined;
     canvas.current?.parentElement?.querySelector<HTMLTextAreaElement>(`textarea[data-text-box="${boxId}"]`)?.focus();
+  });
+
+  useLayoutEffect(() => {
+    const pending = boxToFit.current;
+    if (!pending) return;
+    boxToFit.current = undefined;
+    const boxId = pending.id;
+    const element = canvas.current?.parentElement?.querySelector<HTMLElement>(`[data-box-id="${boxId}"] :is(textarea, .text-box-content)`);
+    const layer = element?.closest<HTMLElement>(".text-layer");
+    const box = page.textBoxes.find((item) => item.id === boxId);
+    if (!element || !layer?.clientHeight || !box || element.scrollHeight <= element.clientHeight + 1) return;
+    const borders = element.offsetHeight - element.clientHeight;
+    const needed = Math.ceil((element.scrollHeight + borders) * pageHeight / layer.clientHeight);
+    updateTextBox(boxId, { height: Math.min(Math.max(box.height, needed), Math.max(box.height, pageHeight - box.y)) }, { coalesce: pending.undoKey });
   });
 
   useEffect(() => {
@@ -441,6 +473,67 @@ export function InkCanvas({ page, pageNumber, paper, paperSpacing, tool, zoom, c
     }, options);
   }
 
+  function startBoxResize(event: PointerEvent<HTMLElement>, box: TextBox, edge: ResizeEdge) {
+    if (!event.isPrimary || event.button !== 0 || boxResize.current || gesture.current) return;
+    // Keep focus in the text box being edited and stop the canvas from starting a stroke.
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    resizeCount.current += 1;
+    boxResize.current = { pointerId: event.pointerId, box, edge, start: pointOnPage(event, false), undoKey: `resize:${box.id}:${resizeCount.current}` };
+  }
+
+  function updateBoxResize(event: PointerEvent<HTMLElement>) {
+    const current = boxResize.current;
+    if (!current || current.pointerId !== event.pointerId) return;
+    const point = pointOnPage(event, false);
+    const { min, max } = boxResizeLimits(current.box);
+    const bounds = resizeTextBox(current.box, current.edge, { x: point.x - current.start.x, y: point.y - current.start.y }, min, max);
+    setBoxPreview({ id: current.box.id, bounds });
+  }
+
+  function finishBoxResize(event: PointerEvent<HTMLElement>, cancel = false) {
+    const current = boxResize.current;
+    if (!current || current.pointerId !== event.pointerId) return;
+    boxResize.current = undefined;
+    setBoxPreview(undefined);
+    if (cancel) return;
+    const point = pointOnPage(event, false);
+    const { min, max } = boxResizeLimits(current.box);
+    boxToFit.current = { id: current.box.id, undoKey: current.undoKey };
+    updateTextBox(current.box.id, resizeTextBox(current.box, current.edge, { x: point.x - current.start.x, y: point.y - current.start.y }, min, max), { coalesce: current.undoKey });
+    requestRender();
+  }
+
+  function keyboardBoxResize(event: ReactKeyboardEvent<HTMLButtonElement>, box: TextBox) {
+    const step = event.shiftKey ? 40 : 10;
+    const delta = event.key === "ArrowRight" ? { x: step, y: 0 } : event.key === "ArrowLeft" ? { x: -step, y: 0 } :
+      event.key === "ArrowDown" ? { x: 0, y: step } : event.key === "ArrowUp" ? { x: 0, y: -step } : undefined;
+    if (!delta) return;
+    event.preventDefault();
+    const angle = box.rotation ?? 0;
+    // Arrow keys work along the box's own axes, so turn them into a page-space movement.
+    const pageDelta = { x: delta.x * Math.cos(angle) - delta.y * Math.sin(angle), y: delta.x * Math.sin(angle) + delta.y * Math.cos(angle) };
+    const { min, max } = boxResizeLimits(box);
+    // Holding or tapping an arrow key in quick succession is one undo step.
+    const undoKey = `resize-keys:${box.id}`;
+    boxToFit.current = { id: box.id, undoKey };
+    updateTextBox(box.id, resizeTextBox(box, "se", pageDelta, min, max), { coalesce: undoKey });
+    requestRender();
+  }
+
+  /** Grows a box downward while typing so new lines stay visible; it never shrinks on its own. */
+  function changeText(input: HTMLTextAreaElement, box: TextBox) {
+    const layer = input.closest<HTMLElement>(".text-layer");
+    const update: Partial<TextBox> = { text: input.value };
+    if (layer?.clientHeight && input.scrollHeight > input.clientHeight + 1) {
+      const borders = input.offsetHeight - input.clientHeight;
+      const needed = (input.scrollHeight + borders) * pageHeight / layer.clientHeight;
+      update.height = Math.min(Math.max(box.height, Math.ceil(needed)), Math.max(box.height, pageHeight - box.y));
+    }
+    updateTextBox(box.id, update, { coalesce: `text:${box.id}` });
+  }
+
   function keyboardTransform(event: ReactKeyboardEvent<HTMLButtonElement>, action: "resize" | "rotate", origin: Point) {
     const direction = ["ArrowUp", "ArrowRight", "+"].includes(event.key) ? 1 :
       ["ArrowDown", "ArrowLeft", "-"].includes(event.key) ? -1 : 0;
@@ -478,25 +571,29 @@ export function InkCanvas({ page, pageNumber, paper, paperSpacing, tool, zoom, c
           <div className={`text-layer ${tool.type === "text" ? "text-editing" : ""}`}>
             {page.textBoxes.map((box) => {
               const isSelected = selected.has(box.id);
-              const displayed = preview && isSelected ? transformTextBox(box, preview) : box;
+              const transformed = preview && isSelected ? transformTextBox(box, preview) : box;
+              const resizing = boxPreview?.id === box.id;
+              const displayed = resizing ? { ...transformed, ...boxPreview.bounds } : transformed;
               const empty = !box.text.trim();
+              // Resize handles show on text boxes while typing, and on the one box the Pan tool has selected.
+              const resizable = tool.type === "text" || (tool.type === "pan" && isSelected && selected.size === 1);
               return <div key={box.id} data-box-id={box.id}
-                className={`text-box${isSelected ? " text-selected" : ""}${empty ? " text-empty" : ""}`}
+                className={`text-box${isSelected ? " text-selected" : ""}${empty ? " text-empty" : ""}${resizing ? " text-resizing" : ""}`}
                 style={{ ...boxStyle(displayed, displayed.rotation), "--text-scale": displayed.textScale ?? 1 } as CSSProperties}>
                 {tool.type === "text" ? <textarea data-text-box={box.id} aria-label={`Text box on page ${pageNumber}`} placeholder={textPlaceholder} value={box.text}
-                  onChange={(event) => updateTextBox(box.id, { text: event.currentTarget.value }, { coalesce: `text:${box.id}` })}
-                  onBlur={(event) => {
-                    const input = event.currentTarget;
-                    const wrapper = input.parentElement;
-                    const layer = wrapper?.parentElement;
-                    if (!wrapper || !layer?.clientWidth || !layer.clientHeight) return;
-                    const dw = input.offsetWidth - wrapper.clientWidth;
-                    const dh = input.offsetHeight - wrapper.clientHeight;
-                    if (Math.abs(dw) > 1 || Math.abs(dh) > 1) updateTextBox(box.id, {
-                      width: box.width + dw * pageWidth / layer.clientWidth,
-                      height: box.height + dh * pageHeight / layer.clientHeight,
-                    });
-                  }} /> : <div className="text-box-content">{empty ? textPlaceholder : box.text}</div>}
+                  onChange={(event) => changeText(event.currentTarget, box)} /> : <div className="text-box-content">{empty ? textPlaceholder : box.text}</div>}
+                {resizable && <>
+                  <span className="text-box-handle text-box-handle-e" aria-hidden="true"
+                    onPointerDown={(event) => startBoxResize(event, box, "e")} onPointerMove={updateBoxResize} onPointerUp={(event) => finishBoxResize(event)}
+                    onPointerCancel={(event) => finishBoxResize(event, true)} onLostPointerCapture={(event) => finishBoxResize(event, true)} />
+                  <span className="text-box-handle text-box-handle-s" aria-hidden="true"
+                    onPointerDown={(event) => startBoxResize(event, box, "s")} onPointerMove={updateBoxResize} onPointerUp={(event) => finishBoxResize(event)}
+                    onPointerCancel={(event) => finishBoxResize(event, true)} onLostPointerCapture={(event) => finishBoxResize(event, true)} />
+                  <button type="button" className="text-box-handle text-box-handle-se" aria-label="Resize text box"
+                    title="Drag to resize, or use the arrow keys" onKeyDown={(event) => keyboardBoxResize(event, box)}
+                    onPointerDown={(event) => startBoxResize(event, box, "se")} onPointerMove={updateBoxResize} onPointerUp={(event) => finishBoxResize(event)}
+                    onPointerCancel={(event) => finishBoxResize(event, true)} onLostPointerCapture={(event) => finishBoxResize(event, true)} />
+                </>}
               </div>;
             })}
           </div>
